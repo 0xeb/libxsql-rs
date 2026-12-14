@@ -67,14 +67,30 @@
 #![deny(missing_docs)]
 
 mod aggregate;
+#[cfg(any(feature = "serde", feature = "thinclient"))]
+mod bound_query;
 mod capabilities;
 mod database;
 mod error;
 mod function;
+#[cfg(any(feature = "serde", feature = "thinclient"))]
+mod prepared_statement;
 mod statement;
+mod statement_extensions;
+mod statement_inspection;
+mod statement_sql;
 /// Shared borderless and boxed table rendering for command-line consumers.
 pub mod table_printer;
 mod value;
+
+/// Experimental pre-allocated local result publication primitive.
+#[cfg(any(feature = "serde", feature = "thinclient"))]
+pub mod experimental {
+    pub use crate::prepared_statement::{
+        FrozenStatementExtensions, PreparedOpaqueWriter, PreparedOuterOutcome, PreparedSlotState,
+        PreparedStatementFrame, PreparedStatus, adopt_frozen_extensions,
+    };
+}
 
 /// SQL export helpers: serialize tables to a SQL `CREATE`/`INSERT` script.
 pub mod export;
@@ -107,6 +123,11 @@ pub type Json = serde_json::Value;
 pub type OrderedJson = serde_json::Value;
 
 pub use aggregate::AggregateContext;
+#[cfg(any(feature = "serde", feature = "thinclient"))]
+pub use bound_query::{
+    BOUND_QUERY_PROTOCOL, BoundQueryRequestOptions, decode_query_parameters,
+    encode_query_parameters, make_bound_query_request,
+};
 pub use capabilities::{SqlCapability, define_sql_capabilities};
 pub use database::{
     Database, FunctionFlags, QueryOptions, QueryOutcome, QueryResult, Row, ScriptExecutionMode,
@@ -128,6 +149,14 @@ pub use script::{
     script_result_to_jsonl, stream_database_script_json, stream_database_script_ndjson,
 };
 pub use statement::{Statement, StepResult};
+pub use statement_extensions::{
+    STATEMENT_EXTENSIONS_MAX_BYTES, STATEMENT_EXTENSIONS_MAX_DEPTH,
+    STATEMENT_EXTENSIONS_MAX_NAMESPACES, STATEMENT_EXTENSIONS_MAX_NODES, StatementExtensions,
+};
+pub use statement_inspection::{
+    StatementAccess, StatementAccessKind, StatementAccessPolicy, StatementInspection,
+    StatementInspectionOptions, StatementTablePermission,
+};
 pub use table_printer::{TablePrintOptions, TableStyle, print_table};
 pub use value::{OwnedValue, ValueRef, ValueType};
 pub use vtab::{

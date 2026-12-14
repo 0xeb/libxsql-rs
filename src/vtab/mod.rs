@@ -593,5 +593,7 @@ pub(crate) use generator::register_generator_table;
 pub(crate) use index::register_index_table;
 pub(crate) use write_surface::{
     WriteCaps, WriteSurfaceRegistry, clear_authorizer_denial, connect_write_surface,
-    destroy_write_surface, install_authorizer, table_write_counter, take_authorizer_denial,
+    destroy_write_surface, install_authorizer, peek_authorizer_denial, set_authorizer_denial,
+    table_write_counter, take_authorizer_denial, unregister_connection_registry,
 };
+pub use write_surface::{note_vtab_write, write_surface_connected, write_surface_destroyed};

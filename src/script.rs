@@ -4,8 +4,10 @@
 // This file is licensed under the Human-Origin Source License v1.0.
 // See LICENSE.
 
+use crate::statement_extensions::StatementExtensions;
+use crate::statement_sql::collect_safe_prepared_statement;
 use crate::table_printer::{self, TablePrintOptions};
-use crate::{Database, Error, Result, ScriptExecutionMode};
+use crate::{Database, Error, OwnedValue, Result, ScriptExecutionMode};
 use libsqlite3_sys as ffi;
 use std::ffi::CString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -42,6 +44,12 @@ pub struct ScriptOptions {
     /// by [`run_script_with_executor`], so a server can abort a runaway script even
     /// under `timeout_ms == 0`. `None` => never cancelled.
     pub should_cancel: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Present means one prepared statement with owned values bound by index.
+    /// Buffered execution only; PRAGMAs and `continue_on_error` are rejected
+    /// before preparation.
+    pub parameters: Option<Vec<OwnedValue>>,
+    /// Opaque product-owned expected source token. Never interpreted by SQLite.
+    pub expected_source: Option<String>,
 }
 
 impl std::fmt::Debug for ScriptOptions {
@@ -54,6 +62,8 @@ impl std::fmt::Debug for ScriptOptions {
                 "should_cancel",
                 &self.should_cancel.as_ref().map(|_| "<fn>"),
             )
+            .field("parameters", &self.parameters.as_ref().map(Vec::len))
+            .field("expected_source", &self.expected_source)
             .finish()
     }
 }
@@ -85,6 +95,8 @@ pub struct StatementResult {
     pub partial: bool,
     /// Non-fatal notices — e.g. the partial-rows timeout warning.
     pub warnings: Vec<String>,
+    /// Provider-owned validated JSON extension metadata attached to this statement.
+    pub extensions: StatementExtensions,
 }
 
 impl StatementResult {
@@ -170,16 +182,51 @@ pub fn quote_identifier(identifier: &str) -> String {
 /// are dropped and any trailing incomplete text is kept as a final statement.
 pub fn collect_statements(script: &str) -> Result<Vec<String>> {
     let mut statements = Vec::new();
-    let mut current = String::new();
-
-    for ch in script.chars() {
-        current.push(ch);
-        if sqlite_complete(&current)? {
-            let trimmed = current.trim();
-            if !trimmed.is_empty() {
-                statements.push(trimmed.to_string());
+    let bytes = script.as_bytes();
+    let mut current = String::with_capacity(script.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let begin = i;
+        let b = bytes[i];
+        if matches!(b, b'\'' | b'"' | b'`' | b'[') {
+            let close = if b == b'[' { b']' } else { b };
+            i += 1;
+            while i < bytes.len() {
+                let ch = bytes[i];
+                i += 1;
+                if ch != close {
+                    continue;
+                }
+                if close != b']' && i < bytes.len() && bytes[i] == close {
+                    i += 1;
+                } else {
+                    break;
+                }
             }
-            current.clear();
+            current.push_str(&script[begin..i]);
+        } else if bytes[i..].starts_with(b"--") {
+            i = match bytes[i + 2..].iter().position(|&c| c == b'\n') {
+                Some(offset) => i + 2 + offset + 1,
+                None => bytes.len(),
+            };
+            current.push_str(&script[begin..i]);
+        } else if bytes[i..].starts_with(b"/*") {
+            i = match script[i + 2..].find("*/") {
+                Some(offset) => i + 2 + offset + 2,
+                None => bytes.len(),
+            };
+            current.push_str(&script[begin..i]);
+        } else {
+            let ch = script[i..].chars().next().expect("valid utf-8 boundary");
+            i += ch.len_utf8();
+            current.push(ch);
+            if ch == ';' && sqlite_complete(&current)? {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    statements.push(trimmed.to_string());
+                }
+                current.clear();
+            }
         }
     }
 
@@ -261,19 +308,22 @@ pub fn run_database_script(
     // cancel check.
     let timeout_ms = options.timeout_ms;
     let should_cancel = options.should_cancel.clone();
+    let parameters = options.parameters.clone();
     run_script_with_executor(script, options, |sql, out| {
         // Reuse Database::query_with_options, which owns the timeout + cancellation
         // machinery (progress handler + interrupt checker + partial-result flags),
         // and round-trip its signalling into the statement result. Mirrors the C++
         // run_database_script executor (which sets qopts.should_cancel too).
-        let outcome = db.query_with_options(
-            sql,
-            crate::database::QueryOptions {
-                timeout_ms,
-                should_cancel: should_cancel.clone(),
-                ..Default::default()
-            },
-        );
+        let qopts = crate::database::QueryOptions {
+            timeout_ms,
+            should_cancel: should_cancel.clone(),
+            ..Default::default()
+        };
+        let outcome = if let Some(params) = parameters.as_deref() {
+            db.query_with_params(sql, params, qopts)
+        } else {
+            db.query_with_options(sql, qopts)
+        };
         out.columns = outcome.result.columns;
         out.rows = outcome
             .result
@@ -312,16 +362,37 @@ where
     F: FnMut(&str, &mut StatementResult),
 {
     let options = with_sticky_cancellation(options);
-    let statements = match collect_statements(script) {
-        Ok(statements) => statements,
-        Err(error) => {
-            return ScriptResult {
-                success: false,
-                parse_error: error.to_string(),
-                ..Default::default()
-            };
+    let statements = if options.parameters.is_some() {
+        match collect_safe_prepared_statement(script, None) {
+            Ok(statement) => vec![statement],
+            Err(error) => {
+                return ScriptResult {
+                    success: false,
+                    parse_error: error,
+                    ..Default::default()
+                };
+            }
+        }
+    } else {
+        match collect_statements(script) {
+            Ok(statements) => statements,
+            Err(error) => {
+                return ScriptResult {
+                    success: false,
+                    parse_error: error.to_string(),
+                    ..Default::default()
+                };
+            }
         }
     };
+    if options.parameters.is_some() && options.continue_on_error {
+        return ScriptResult {
+            success: false,
+            parse_error: "Bound queries require exactly one statement and fail-fast execution"
+                .to_string(),
+            ..Default::default()
+        };
+    }
     let mut output = ScriptResult {
         success: true,
         statement_count: statements.len(),
@@ -559,6 +630,17 @@ where
     F: FnMut(&str) -> bool,
 {
     use serde_json::{Value, json};
+    if options.parameters.is_some() {
+        let rejected = ScriptResult {
+            success: false,
+            parse_error: "Bound queries require buffered JSON execution".to_string(),
+            ..ScriptResult::default()
+        };
+        if let Ok(encoded) = script_result_to_json(&rejected) {
+            let _ = sink(&encoded);
+        }
+        return rejected;
+    }
     let options = with_sticky_cancellation(options);
 
     let statements = match collect_statements(script) {
@@ -730,6 +812,7 @@ where
             timed_out: outcome.timed_out,
             partial: outcome.partial,
             warnings: outcome.warnings,
+            extensions: StatementExtensions::new(),
         };
         if !success {
             output.success = false;
@@ -780,6 +863,15 @@ where
 {
     use serde_json::{Map, Value, json};
     use std::collections::HashSet;
+    if options.parameters.is_some() {
+        let rejected = ScriptResult {
+            success: false,
+            parse_error: "Bound queries require buffered JSON execution".to_string(),
+            ..ScriptResult::default()
+        };
+        let _ = sink(&script_result_to_jsonl(&rejected));
+        return rejected;
+    }
     let options = with_sticky_cancellation(options);
 
     let statements = match collect_statements(script) {
@@ -909,6 +1001,7 @@ where
             timed_out: outcome.timed_out,
             partial: outcome.partial,
             warnings: outcome.warnings,
+            extensions: StatementExtensions::new(),
         };
         if !success {
             output.success = false;
@@ -1083,6 +1176,12 @@ pub fn script_result_to_json_with_sql(result: &ScriptResult, include_sql: bool) 
             if !statement.warnings.is_empty() {
                 object.insert("warnings".to_string(), json!(statement.warnings));
             }
+            if !statement.extensions.is_empty() {
+                object.insert(
+                    "extensions".to_string(),
+                    statement.extensions.value().clone(),
+                );
+            }
             serde_json::Value::Object(object)
         })
         .collect::<Vec<_>>();
@@ -1119,17 +1218,24 @@ pub fn json_to_script_result(json_str: &str) -> ScriptResult {
         None => return failed(),
     };
 
-    let results = object
-        .get("results")
-        .and_then(|results| results.as_array())
-        .map(|results| {
-            results
-                .iter()
-                .filter_map(|statement| statement.as_object())
-                .map(json_to_statement_result)
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut results = Vec::new();
+    if let Some(items) = object.get("results").and_then(|results| results.as_array()) {
+        for item in items {
+            let Some(stmt_obj) = item.as_object() else {
+                continue;
+            };
+            match json_to_statement_result(stmt_obj) {
+                Ok(stmt) => results.push(stmt),
+                Err(parse_error) => {
+                    return ScriptResult {
+                        success: false,
+                        parse_error,
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+    }
 
     ScriptResult {
         success: object
@@ -1164,7 +1270,18 @@ pub fn json_to_script_result(json_str: &str) -> ScriptResult {
 #[cfg(any(feature = "serde", feature = "thinclient"))]
 fn json_to_statement_result(
     object: &serde_json::Map<String, serde_json::Value>,
-) -> StatementResult {
+) -> std::result::Result<StatementResult, String> {
+    let mut extensions = StatementExtensions::new();
+    if let Some(ext_value) = object.get("extensions") {
+        let Some(ext_map) = ext_value.as_object() else {
+            return Err("json_to_script_result: invalid statement extensions".to_string());
+        };
+        for (name, val) in ext_map {
+            if extensions.set(name, val.clone()).is_err() {
+                return Err("json_to_script_result: invalid statement extensions".to_string());
+            }
+        }
+    }
     let columns = object
         .get("columns")
         .and_then(|columns| columns.as_array())
@@ -1205,7 +1322,7 @@ fn json_to_statement_result(
         })
         .unwrap_or_default();
 
-    StatementResult {
+    Ok(StatementResult {
         statement_index: object
             .get("statement_index")
             .and_then(serde_json::Value::as_u64)
@@ -1252,7 +1369,8 @@ fn json_to_statement_result(
                     .collect()
             })
             .unwrap_or_default(),
-    }
+        extensions,
+    })
 }
 
 /// Serialize an elapsed-millisecond value the way the C++ `append_json_number`

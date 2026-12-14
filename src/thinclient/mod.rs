@@ -27,6 +27,48 @@ pub(crate) type CancelFn = dyn Fn() -> Result<()> + Send + Sync + 'static;
 pub(crate) type StreamingExecutorFn =
     dyn Fn(&str, &ScriptOptions, bool, &mut StreamSink<'_>) + Send + Sync + 'static;
 
+/// Mutable buffered HTTP response passed to a recovery callback.
+#[derive(Clone, Debug)]
+pub struct BufferedHttpResponse {
+    /// HTTP status code (defaults to `200`).
+    pub status: u16,
+    /// `Content-Type` header value.
+    pub content_type: String,
+    /// Response body text.
+    pub body: String,
+    /// Optional additional response headers.
+    pub headers: Vec<(String, String)>,
+}
+
+impl Default for BufferedHttpResponse {
+    fn default() -> Self {
+        Self {
+            status: 200,
+            content_type: "application/json".to_string(),
+            body: String::new(),
+            headers: Vec::new(),
+        }
+    }
+}
+
+/// Per-request buffered response recovery callback invoked when execution,
+/// formatting, or response validation fails. Return `true` after populating
+/// `response` to suppress the generic 500 error.
+pub type BufferedResponseRecoveryFn =
+    dyn Fn(&ScriptResult, &str, &mut BufferedHttpResponse) -> bool + Send + Sync + 'static;
+
+/// Factory invoked before buffered query execution to prepare an optional
+/// per-request [`BufferedResponseRecoveryFn`].
+pub type BufferedResponseRecoveryFactoryFn = dyn Fn(
+        &str,
+        &ScriptOptions,
+        &str,
+        &mut BufferedHttpResponse,
+    ) -> Option<Box<BufferedResponseRecoveryFn>>
+    + Send
+    + Sync
+    + 'static;
+
 /// Sink a [`HttpQueryServerConfig::streaming_executor`] writes its output to,
 /// one piece at a time (typically one row). It returns `false` once the client
 /// has disconnected (or an earlier write failed); the executor should then stop

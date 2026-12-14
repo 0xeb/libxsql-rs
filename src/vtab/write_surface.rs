@@ -29,6 +29,10 @@ use std::rc::Rc;
 
 use super::ffi::unsupported_write_message;
 use crate::error::{Error, Result};
+use crate::statement_inspection::{InspectionFailure, StatementInspectionCapture};
+use std::collections::HashMap as StdHashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Mutex, OnceLock};
 
 /// Write capabilities of a registered virtual-table module, consulted by the
 /// prepare-time write-surface authorizer.
@@ -42,18 +46,192 @@ pub(crate) struct WriteCaps {
 /// Per-connection registry of concrete schema-qualified virtual-table surfaces.
 #[derive(Default)]
 pub(crate) struct WriteSurfaceRegistry {
+    module_caps: HashMap<String, WriteCaps>,
     table_caps: HashMap<String, WriteCaps>,
     preparing_drop: Option<String>,
+    inspection: Option<*mut StatementInspectionCapture<'static>>,
     // The connection's virtual-table write counter (`Database::vtab_write_count`).
     // Each counting table holds a clone from its xConnect, so a write bumps it
     // without borrowing this registry.
     vtab_writes: Rc<Cell<u64>>,
 }
 
+fn registry_by_connection() -> &'static Mutex<StdHashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<StdHashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(StdHashMap::new()))
+}
+
+pub(crate) fn register_connection_registry(
+    db: *mut ffi::sqlite3,
+    registry: *const RefCell<WriteSurfaceRegistry>,
+) {
+    if let Ok(mut map) = registry_by_connection().lock() {
+        map.insert(db as usize, registry as usize);
+    }
+}
+
+pub(crate) fn unregister_connection_registry(db: *mut ffi::sqlite3) {
+    if let Ok(mut map) = registry_by_connection().lock() {
+        map.remove(&(db as usize));
+    }
+}
+
+/// Notify the connection's write-surface authorizer that a custom SQLite module
+/// instance connected or was created (`xCreate`/`xConnect`).
+///
+/// # Safety
+/// `db`, `module_name`, `schema_name`, and `table_name` must be valid pointers
+/// from a live SQLite connection callback, invoked on the thread that owns the
+/// [`crate::Database`].
+pub unsafe fn write_surface_connected(
+    db: *mut ffi::sqlite3,
+    module_name: *const c_char,
+    schema_name: *const c_char,
+    table_name: *const c_char,
+) {
+    if db.is_null() || module_name.is_null() || table_name.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let reg_ptr = registry_by_connection()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(db as usize)).copied());
+        let Some(reg_ptr) = reg_ptr else {
+            return;
+        };
+        unsafe {
+            let module = CStr::from_ptr(module_name)
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            let raw_schema = if schema_name.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(schema_name).to_string_lossy().into_owned()
+            };
+            let schema = if raw_schema.is_empty() {
+                "main".to_string()
+            } else {
+                raw_schema
+            };
+            let table = CStr::from_ptr(table_name).to_string_lossy().into_owned();
+            if table.is_empty() {
+                return;
+            }
+            let registry = &*(reg_ptr as *const RefCell<WriteSurfaceRegistry>);
+            if let Ok(mut reg) = registry.try_borrow_mut()
+                && let Some(caps) = reg.module_caps.get(&module).cloned()
+            {
+                reg.connect_table(&schema, &table, caps);
+            }
+        }
+    }));
+}
+
+/// Notify the connection's write-surface authorizer that a custom SQLite module
+/// instance was destroyed (`xDestroy`).
+///
+/// # Safety
+/// `db`, `schema_name`, and `table_name` must be valid pointers from a live
+/// SQLite connection callback, invoked on the thread that owns the
+/// [`crate::Database`].
+pub unsafe fn write_surface_destroyed(
+    db: *mut ffi::sqlite3,
+    schema_name: *const c_char,
+    table_name: *const c_char,
+) {
+    if db.is_null() || table_name.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let reg_ptr = registry_by_connection()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(db as usize)).copied());
+        let Some(reg_ptr) = reg_ptr else {
+            return;
+        };
+        unsafe {
+            let raw_schema = if schema_name.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(schema_name).to_string_lossy().into_owned()
+            };
+            let schema = if raw_schema.is_empty() {
+                "main".to_string()
+            } else {
+                raw_schema
+            };
+            let table = CStr::from_ptr(table_name).to_string_lossy().into_owned();
+            if table.is_empty() {
+                return;
+            }
+            let registry = &*(reg_ptr as *const RefCell<WriteSurfaceRegistry>);
+            if let Ok(mut reg) = registry.try_borrow_mut() {
+                reg.remove_table(&schema, &table);
+            }
+        }
+    }));
+}
+
+/// Record one virtual-table write on `db`'s connection write counter when
+/// `counts_as_write` is `true` (for custom SQLite modules registered via
+/// [`crate::Database::register_sqlite_module`]).
+///
+/// # Safety
+/// `db` must be a live SQLite connection handle owned by an open [`crate::Database`],
+/// invoked on the thread that owns that [`crate::Database`].
+pub unsafe fn note_vtab_write(db: *mut ffi::sqlite3, counts_as_write: bool) {
+    if !counts_as_write || db.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let reg_ptr = registry_by_connection()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(db as usize)).copied());
+        let Some(reg_ptr) = reg_ptr else {
+            return;
+        };
+        unsafe {
+            let registry = &*(reg_ptr as *const RefCell<WriteSurfaceRegistry>);
+            if let Ok(reg) = registry.try_borrow() {
+                let counter = reg.vtab_write_counter();
+                counter.set(counter.get().saturating_add(1));
+            }
+        }
+    }));
+}
+
 impl WriteSurfaceRegistry {
     /// The connection's virtual-table write counter, shared with its tables.
     pub(crate) fn vtab_write_counter(&self) -> Rc<Cell<u64>> {
         self.vtab_writes.clone()
+    }
+
+    /// Record module-level write capabilities for a custom SQLite module.
+    pub(crate) fn record_module(&mut self, module_name: &str, caps: WriteCaps) {
+        self.module_caps
+            .insert(module_name.to_ascii_lowercase(), caps);
+    }
+
+    /// Install an active statement-inspection capture; returns `None` if already active.
+    pub(crate) fn begin_inspection(
+        &mut self,
+        capture: *mut StatementInspectionCapture<'static>,
+    ) -> Option<Option<String>> {
+        if self.inspection.is_some() {
+            return None;
+        }
+        let previous_drop = self.preparing_drop.take();
+        self.inspection = Some(capture);
+        Some(previous_drop)
+    }
+
+    /// Restore the pre-inspection authorizer state.
+    pub(crate) fn end_inspection(&mut self, previous_drop: Option<String>) {
+        self.inspection = None;
+        self.preparing_drop = previous_drop;
     }
 
     /// Record a concrete table from its module's `xCreate`/`xConnect` callback.
@@ -151,6 +329,11 @@ pub(crate) fn clear_authorizer_denial() {
     AUTHZ_DENIAL.with(|slot| *slot.borrow_mut() = None);
 }
 
+/// Peek at the stashed denial message without clearing it.
+pub(crate) fn peek_authorizer_denial() -> Option<String> {
+    AUTHZ_DENIAL.with(|slot| slot.borrow().clone())
+}
+
 /// Take the stashed denial message, if any (clears the slot).
 pub(crate) fn take_authorizer_denial() -> Option<String> {
     AUTHZ_DENIAL.with(|slot| slot.borrow_mut().take())
@@ -167,6 +350,7 @@ pub(crate) unsafe fn install_authorizer(
     db: *mut ffi::sqlite3,
     registry: *const RefCell<WriteSurfaceRegistry>,
 ) {
+    register_connection_registry(db, registry);
     unsafe {
         ffi::sqlite3_set_authorizer(db, Some(write_surface_authorizer), registry as *mut c_void);
     }
@@ -181,13 +365,23 @@ unsafe extern "C" fn write_surface_authorizer(
     a1: *const c_char,
     a2: *const c_char,
     db_name: *const c_char,
-    _trigger: *const c_char,
+    origin: *const c_char,
 ) -> c_int {
-    unsafe {
-        if p_arg.is_null() || a1.is_null() {
+    let result = catch_unwind(AssertUnwindSafe(|| unsafe {
+        if p_arg.is_null() {
             return ffi::SQLITE_OK;
         }
-        let registry = &*(p_arg as *const RefCell<WriteSurfaceRegistry>);
+        let registry_cell = &*(p_arg as *const RefCell<WriteSurfaceRegistry>);
+        let mut registry = registry_cell.borrow_mut();
+        if let Some(inspection) = registry.inspection {
+            let rc = (*inspection).authorize(action, a1, a2, db_name, origin);
+            if rc != ffi::SQLITE_OK {
+                return rc;
+            }
+        }
+        if a1.is_null() {
+            return ffi::SQLITE_OK;
+        }
         let table = match CStr::from_ptr(a1).to_str() {
             Ok(table) => table,
             Err(_) => return ffi::SQLITE_OK,
@@ -201,14 +395,10 @@ unsafe extern "C" fn write_surface_authorizer(
             }
         };
         let target = table_key(schema, table);
-        let mut registry = registry.borrow_mut();
         if action == ffi::SQLITE_DROP_VTABLE || action == ffi::SQLITE_DROP_TABLE {
             registry.preparing_drop = registry.table_caps.contains_key(&target).then_some(target);
             return ffi::SQLITE_OK;
         }
-        // SQLite authorizes one internal DELETE while compiling DROP TABLE.
-        // Permit that companion action, but do not retire the surface until the
-        // statement executes and the module's xDestroy callback runs.
         if action == ffi::SQLITE_DELETE
             && registry.preparing_drop.as_deref() == Some(target.as_str())
         {
@@ -223,7 +413,7 @@ unsafe extern "C" fn write_surface_authorizer(
             return ffi::SQLITE_OK;
         }
         let Some(caps) = registry.caps_for_table(schema, table) else {
-            return ffi::SQLITE_OK; // not one of our vtables
+            return ffi::SQLITE_OK;
         };
         let (verb, leaf) = match action {
             ffi::SQLITE_INSERT => {
@@ -263,6 +453,22 @@ unsafe extern "C" fn write_surface_authorizer(
         };
         set_authorizer_denial(unsupported_write_message(verb, table, leaf));
         ffi::SQLITE_DENY
+    }));
+    match result {
+        Ok(rc) => rc,
+        Err(_) => {
+            if !p_arg.is_null() {
+                unsafe {
+                    let registry_cell = &*(p_arg as *const RefCell<WriteSurfaceRegistry>);
+                    if let Ok(registry) = registry_cell.try_borrow()
+                        && let Some(inspection) = registry.inspection
+                    {
+                        (*inspection).failure = InspectionFailure::Exception;
+                    }
+                }
+            }
+            ffi::SQLITE_DENY
+        }
     }
 }
 

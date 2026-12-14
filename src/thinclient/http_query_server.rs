@@ -4,6 +4,8 @@
 // This file is licensed under the Human-Origin Source License v1.0.
 // See LICENSE.
 
+use crate::bound_query::{BOUND_QUERY_PROTOCOL, decode_query_parameters};
+use crate::statement_sql::collect_safe_prepared_statement;
 use crate::{
     Error, Result, ScriptOptions, ScriptResult, json_to_script_result, run_script_with_executor,
     script_result_to_csv, script_result_to_json_with_sql, script_result_to_jsonl,
@@ -26,9 +28,9 @@ use super::compress;
 use super::json::{json_error, json_error_with_hint};
 use super::streaming::{StreamJob, respond_streaming};
 use super::{
-    CancelFn, DurationFn, HttpRequest, InterruptFn, QueryFn, RouteFn, ScriptExecutorFn, SizeFn,
-    StatementExecutorFn, StatusFn, StreamingExecutorFn, bind_address_port, ensure_secure_bind,
-    io_error, split_target,
+    BufferedHttpResponse, BufferedResponseRecoveryFactoryFn, CancelFn, DurationFn, HttpRequest,
+    InterruptFn, QueryFn, RouteFn, ScriptExecutorFn, SizeFn, StatementExecutorFn, StatusFn,
+    StreamingExecutorFn, bind_address_port, ensure_secure_bind, io_error, split_target,
 };
 
 /// HTTP query server settings.
@@ -131,6 +133,16 @@ pub struct HttpQueryServerConfig {
     /// [`Self::serialize_requests`] holds its lock until the stream ends.
     /// Takes precedence over every other executor for a streaming request.
     pub streaming_executor: Option<Arc<StreamingExecutorFn>>,
+    /// Opt in only when [`Self::script_executor`] forwards
+    /// [`ScriptOptions::parameters`] to a prepared-query execution path.
+    pub bound_parameters: bool,
+    /// Opt in only when [`Self::script_executor`] validates
+    /// [`ScriptOptions::expected_source`] against its active source context.
+    pub expected_source: bool,
+    /// Optional buffered-only response recovery factory invoked before execution
+    /// so a caller can retain the [`ScriptResult`] through formatting or
+    /// execution errors.
+    pub prepare_buffered_response_recovery: Option<Arc<BufferedResponseRecoveryFactoryFn>>,
 }
 
 impl Default for HttpQueryServerConfig {
@@ -160,6 +172,9 @@ impl Default for HttpQueryServerConfig {
             max_request_body_bytes: 64 * 1024 * 1024,
             cancel_fn: None,
             streaming_executor: None,
+            bound_parameters: false,
+            expected_source: false,
+            prepare_buffered_response_recovery: None,
         }
     }
 }
@@ -284,6 +299,7 @@ impl HttpQueryServer {
             query: self.query,
             script_executor: self.config.script_executor.clone(),
             statement_executor: self.config.statement_executor.clone(),
+            recovery_factory: self.config.prepare_buffered_response_recovery.clone(),
             queue,
             interrupt_check,
             cancel_epoch,
@@ -314,6 +330,7 @@ pub struct HttpQueryServerHandle {
     query: Arc<QueryFn>,
     script_executor: Option<Arc<ScriptExecutorFn>>,
     statement_executor: Option<Arc<StatementExecutorFn>>,
+    recovery_factory: Option<Arc<BufferedResponseRecoveryFactoryFn>>,
     queue: Option<Arc<CommandQueue>>,
     interrupt_check: Arc<Mutex<Option<Arc<InterruptFn>>>>,
     cancel_epoch: Arc<AtomicU64>,
@@ -372,6 +389,7 @@ impl HttpQueryServerHandle {
             self.script_executor.as_ref(),
             self.statement_executor.as_ref(),
             &self.query,
+            self.recovery_factory.as_ref(),
             timeout,
             &self.shutdown,
             &self.cancel_epoch,
@@ -577,11 +595,8 @@ impl CommandQueue {
         shutdown: &AtomicBool,
         cancel_cell: Arc<AtomicU64>,
     ) -> QueryHttpResponse {
-        let json_response = |status, body| QueryHttpResponse {
-            status,
-            content_type: "application/json".to_string(),
-            body,
-        };
+        let json_response =
+            |status, body| QueryHttpResponse::plain(status, "application/json", body);
         if shutdown.load(Ordering::SeqCst) {
             return json_response(503, json_error("HTTP server stopped"));
         }
@@ -704,11 +719,11 @@ impl CommandQueue {
         };
         for command in commands {
             let mut state = command.state.lock().expect("command lock poisoned");
-            *state = QueuedCommandState::Finished(QueryHttpResponse {
-                status: 503,
-                content_type: "application/json".to_string(),
-                body: json_error("HTTP server stopped"),
-            });
+            *state = QueuedCommandState::Finished(QueryHttpResponse::plain(
+                503,
+                "application/json",
+                json_error("HTTP server stopped"),
+            ));
             command.done.notify_all();
         }
     }
@@ -801,10 +816,11 @@ fn handle_connection(
         ("GET", "/help") => respond(request, 200, "text/plain", &config.help_text),
         ("POST", "/query") => {
             match handle_query(config, &executor, &shutdown, &cancel_epoch, &req) {
-                QueryReply::Buffered(response) => respond(
+                QueryReply::Buffered(response) => respond_with_headers(
                     request,
                     response.status,
                     &response.content_type,
+                    &response.headers,
                     &response.body,
                 ),
                 // The serialize guard (if any) lives in `stream` and is dropped
@@ -924,6 +940,16 @@ pub(crate) fn respond(
     content_type: &str,
     body: &str,
 ) -> Result<()> {
+    respond_with_headers(request, status, content_type, &[], body)
+}
+
+fn respond_with_headers(
+    request: TinyRequest,
+    status: u16,
+    content_type: &str,
+    extra_headers: &[(String, String)],
+    body: &str,
+) -> Result<()> {
     let compressible = compress::can_compress_content_type(content_type);
     let gzip = compressible && compress::accepts_gzip(request.headers());
     let data = if gzip {
@@ -934,6 +960,11 @@ pub(crate) fn respond(
     let mut response = TinyResponse::from_data(data)
         .with_status_code(status)
         .with_header(content_type_header(content_type)?);
+    for (name, value) in extra_headers {
+        if let Ok(header) = TinyHeader::from_bytes(name.as_bytes(), value.as_bytes()) {
+            response.add_header(header);
+        }
+    }
     if compressible {
         for header in compress::encoding_headers(gzip) {
             response.add_header(header);
@@ -946,6 +977,18 @@ struct QueryHttpResponse {
     status: u16,
     content_type: String,
     body: String,
+    headers: Vec<(String, String)>,
+}
+
+impl QueryHttpResponse {
+    fn plain(status: u16, content_type: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            content_type: content_type.into(),
+            body: body.into(),
+            headers: Vec::new(),
+        }
+    }
 }
 
 /// What `/query` resolved to: a materialized response, or a stream to run.
@@ -1019,39 +1062,137 @@ fn content_type_for(format: &str) -> &'static str {
     }
 }
 
+fn inject_request_protocol(body: &mut String) -> Result<()> {
+    if !body.ends_with('}') {
+        return Err(Error::Message(
+            "Bound query formatter produced invalid JSON envelope".to_string(),
+        ));
+    }
+    let member = format!(",\"request_protocol\":\"{BOUND_QUERY_PROTOCOL}\"");
+    body.insert_str(body.len() - 1, &member);
+    Ok(())
+}
+
+fn validate_bound_script_result(script: &ScriptResult) -> Result<()> {
+    let mut finite = script.elapsed_ms_total.is_finite();
+    for statement in &script.results {
+        finite = finite && statement.elapsed_ms.is_finite();
+    }
+    if !finite {
+        return Err(Error::Message(
+            "Bound query result has non-finite elapsed time".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Execute one resolved request by executor precedence:
-/// `script_executor` > `statement_executor` > `query_fn`. Only the script
-/// executor has an in-flight cancellation seam. Both executor forms format
-/// directly from a [`ScriptResult`]; the callback path
-/// returns a JSON string, re-parsed only for non-json output formats.
-fn render_query(
+/// `script_executor` > `statement_executor` > `query_fn`, honoring optional
+/// buffered response recovery and bound-query `request_protocol` injection.
+fn execute_buffered_query(
     script_executor: Option<&Arc<ScriptExecutorFn>>,
     statement_executor: Option<&Arc<StatementExecutorFn>>,
     query: &Arc<QueryFn>,
+    recovery_factory: Option<&Arc<BufferedResponseRecoveryFactoryFn>>,
     sql: &str,
     opts: &ScriptOptions,
     format: &str,
-) -> Result<String> {
-    if let Some(script_executor) = script_executor {
-        let result = catch_unwind(AssertUnwindSafe(|| script_executor(sql, opts)))
-            .map_err(|_| Error::Message("thinclient script executor panicked".to_string()))?;
-        format_script_result(&result, format, opts.include_sql)
-    } else if let Some(statement_executor) = statement_executor {
-        let statement_executor = statement_executor.clone();
-        let opts_owned = opts.clone();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            run_script_with_executor(sql, opts_owned, |stmt, out| statement_executor(stmt, out))
-        }))
-        .map_err(|_| Error::Message("thinclient statement executor panicked".to_string()))?;
-        format_script_result(&result, format, opts.include_sql)
-    } else {
-        let json = run_query_callback(query, sql)?;
-        if format == "json" {
-            Ok(json)
+) -> QueryHttpResponse {
+    let mut response = BufferedHttpResponse {
+        status: 200,
+        content_type: content_type_for(format).to_string(),
+        body: String::new(),
+        headers: Vec::new(),
+    };
+    let mut recovery = None;
+    let mut script = ScriptResult::default();
+    let try_recover = |recovery: &Option<Box<super::BufferedResponseRecoveryFn>>,
+                       script: &ScriptResult,
+                       message: &str,
+                       response: &mut BufferedHttpResponse|
+     -> bool {
+        let Some(cb) = recovery.as_ref() else {
+            return false;
+        };
+        catch_unwind(AssertUnwindSafe(|| cb(script, message, response))).unwrap_or(false)
+    };
+
+    let outcome: Result<String> = (|| {
+        if let Some(script_executor) = script_executor {
+            if let Some(factory) = recovery_factory {
+                recovery = catch_unwind(AssertUnwindSafe(|| {
+                    factory(sql, opts, format, &mut response)
+                }))
+                .map_err(|_| {
+                    Error::Message("buffered response recovery factory panicked".to_string())
+                })?;
+            }
+            script = catch_unwind(AssertUnwindSafe(|| script_executor(sql, opts)))
+                .map_err(|_| Error::Message("thinclient script executor panicked".to_string()))?;
+            if opts.parameters.is_some() {
+                validate_bound_script_result(&script)?;
+            }
+            let mut body = format_script_result(&script, format, opts.include_sql)?;
+            if opts.parameters.is_some() {
+                inject_request_protocol(&mut body)?;
+            }
+            Ok(body)
+        } else if let Some(statement_executor) = statement_executor {
+            if let Some(factory) = recovery_factory {
+                recovery = catch_unwind(AssertUnwindSafe(|| {
+                    factory(sql, opts, format, &mut response)
+                }))
+                .map_err(|_| {
+                    Error::Message("buffered response recovery factory panicked".to_string())
+                })?;
+            }
+            let statement_executor = statement_executor.clone();
+            let opts_owned = opts.clone();
+            script = catch_unwind(AssertUnwindSafe(|| {
+                run_script_with_executor(sql, opts_owned, |stmt, out| statement_executor(stmt, out))
+            }))
+            .map_err(|_| Error::Message("thinclient statement executor panicked".to_string()))?;
+            format_script_result(&script, format, opts.include_sql)
         } else {
-            format_script_result(&json_to_script_result(&json), format, false)
+            let json = run_query_callback(query, sql)?;
+            if format == "json" {
+                Ok(json)
+            } else {
+                format_script_result(&json_to_script_result(&json), format, false)
+            }
+        }
+    })();
+
+    match outcome {
+        Ok(body) => QueryHttpResponse {
+            status: 200,
+            content_type: content_type_for(format).to_string(),
+            body,
+            headers: response.headers,
+        },
+        Err(err) => {
+            let msg = err.to_string();
+            if try_recover(&recovery, &script, &msg, &mut response) {
+                QueryHttpResponse {
+                    status: response.status,
+                    content_type: response.content_type,
+                    body: response.body,
+                    headers: response.headers,
+                }
+            } else {
+                QueryHttpResponse::plain(500, "application/json", json_error(msg))
+            }
         }
     }
+}
+
+fn coded_json_error(code: &str, message: impl AsRef<str>) -> String {
+    json!({
+        "success": false,
+        "code": code,
+        "error": message.as_ref(),
+    })
+    .to_string()
 }
 
 /// Read a boolean-ish flag from a JSON request body (bool, number, `"1"`/`"true"`).
@@ -1064,15 +1205,15 @@ fn read_json_flag(map: &Map<String, Value>, key: &str) -> bool {
     }
 }
 
-/// Resolve the SQL text from the request body, applying any JSON-body options to
-/// `opts`. Two shapes: raw SQL (default), or `{"sql", "continue_on_error",
-/// "include_sql"}` when the body is declared/looks like JSON. Returns the 400
-/// error body when `application/json` is declared but the body is not a usable
-/// object with a string `sql`.
+/// Resolve the SQL text from the request body, applying any JSON-body options
+/// (including `xsql.bound-query.v1` bound parameters and `expected_source`) to
+/// `opts`. Returns `(http_status, json_error_body)` on validation failure.
 fn resolve_query_sql(
+    config: &HttpQueryServerConfig,
+    format: &str,
     request: &HttpRequest,
     opts: &mut ScriptOptions,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<String, (u16, String)> {
     let ctype = request.header("content-type").unwrap_or_default();
     let json_declared = ctype.contains("application/json");
     let looks_json = json_declared || request.body.trim_start().starts_with('{');
@@ -1080,6 +1221,90 @@ fn resolve_query_sql(
         match serde_json::from_str::<Value>(&request.body) {
             Ok(Value::Object(map)) if map.get("sql").and_then(Value::as_str).is_some() => {
                 let sql = map["sql"].as_str().unwrap_or_default().to_string();
+                if map.contains_key("params")
+                    || map.contains_key("protocol")
+                    || map.contains_key("expected_source")
+                {
+                    if map.get("protocol").and_then(Value::as_str) != Some(BOUND_QUERY_PROTOCOL)
+                        || !map.contains_key("params")
+                    {
+                        return Err((
+                            400,
+                            coded_json_error(
+                                "invalid_query_request",
+                                "Require supported protocol and params",
+                            ),
+                        ));
+                    }
+                    for key in map.keys() {
+                        if !matches!(
+                            key.as_str(),
+                            "protocol"
+                                | "sql"
+                                | "params"
+                                | "expected_source"
+                                | "include_sql"
+                                | "continue_on_error"
+                        ) {
+                            return Err((
+                                400,
+                                coded_json_error(
+                                    "invalid_query_request",
+                                    "Unknown bound-query request field",
+                                ),
+                            ));
+                        }
+                    }
+                    if !config.bound_parameters || config.script_executor.is_none() {
+                        return Err((
+                            422,
+                            coded_json_error(
+                                "binding_not_supported",
+                                "Executor does not support bound queries",
+                            ),
+                        ));
+                    }
+                    if format != "json" || request.header("x-xsql-stream").is_some() {
+                        return Err((
+                            400,
+                            coded_json_error(
+                                "invalid_query_request",
+                                "Bound queries require buffered JSON",
+                            ),
+                        ));
+                    }
+                    if let Err(split_error) = collect_safe_prepared_statement(&sql, None) {
+                        return Err((400, coded_json_error("invalid_query_request", split_error)));
+                    }
+                    let params = decode_query_parameters(&map["params"]).map_err(|err| {
+                        (
+                            400,
+                            coded_json_error("invalid_query_request", err.to_string()),
+                        )
+                    })?;
+                    opts.parameters = Some(params);
+                    if let Some(source_val) = map.get("expected_source") {
+                        if !config.expected_source {
+                            return Err((
+                                422,
+                                coded_json_error(
+                                    "context_not_supported",
+                                    "Executor does not support expected source context",
+                                ),
+                            ));
+                        }
+                        let Some(source) = source_val.as_str().filter(|s| !s.is_empty()) else {
+                            return Err((
+                                400,
+                                coded_json_error(
+                                    "invalid_query_request",
+                                    "Expected source must be a nonempty opaque string",
+                                ),
+                            ));
+                        };
+                        opts.expected_source = Some(source.to_string());
+                    }
+                }
                 if read_json_flag(&map, "continue_on_error") {
                     opts.continue_on_error = true;
                 }
@@ -1089,8 +1314,9 @@ fn resolve_query_sql(
                 return Ok(sql);
             }
             _ if json_declared => {
-                return Err(json_error(
-                    "JSON request body must be an object with a string \"sql\"",
+                return Err((
+                    400,
+                    json_error("JSON request body must be an object with a string \"sql\""),
                 ));
             }
             // Undeclared leading-'{' that isn't valid JSON-with-sql: raw SQL.
@@ -1109,11 +1335,7 @@ fn handle_query<'a>(
     request: &HttpRequest,
 ) -> QueryReply<'a> {
     let json_response = |status: u16, body: String| {
-        QueryReply::Buffered(QueryHttpResponse {
-            status,
-            content_type: "application/json".to_string(),
-            body,
-        })
+        QueryReply::Buffered(QueryHttpResponse::plain(status, "application/json", body))
     };
     if shutdown.load(Ordering::SeqCst) {
         return json_response(503, json_error("HTTP server stopped"));
@@ -1136,19 +1358,15 @@ fn handle_query<'a>(
     }
 
     let mut opts = ScriptOptions::default();
-    // The /cancel epoch snapshot lives in a shared cell armed at EXECUTION start
-    // (the direct arm below / the queue worker at dequeue), NOT at receipt — so a
-    // /cancel that arrives while a queued request is still waiting does not abort
-    // it, only an actually-running query. Mirrors the C++ cancel_epoch_cell.
     let cancel_cell = Arc::new(AtomicU64::new(cancel_epoch.load(Ordering::SeqCst)));
     let should_cancel_epoch = cancel_epoch.clone();
     let should_cancel_cell = cancel_cell.clone();
     opts.should_cancel = Some(Arc::new(move || {
         should_cancel_epoch.load(Ordering::SeqCst) != should_cancel_cell.load(Ordering::SeqCst)
     }));
-    let sql_text = match resolve_query_sql(request, &mut opts) {
+    let sql_text = match resolve_query_sql(config, &format, request, &mut opts) {
         Ok(sql) => sql,
-        Err(body) => return json_response(400, body),
+        Err((status, body)) => return json_response(status, body),
     };
     if sql_text.is_empty() {
         return json_response(400, json_error("Empty query"));
@@ -1159,9 +1377,15 @@ fn handle_query<'a>(
     if request.param("include_sql") == Some("1") {
         opts.include_sql = true;
     }
-    // Per-request timeout override for every executor (`0` = no limit). Absent
-    // or invalid leaves the ScriptOptions default, so a tool with its own
-    // server-side default applies it when it sees `timeout_ms == 0`.
+    if opts.parameters.is_some() && opts.continue_on_error {
+        return json_response(
+            400,
+            coded_json_error(
+                "invalid_query_request",
+                "continue_on_error is not supported for bound queries",
+            ),
+        );
+    }
     if let Some(timeout_ms) = request
         .header("x-xsql-timeout")
         .and_then(|value| parse_timeout_header(&value))
@@ -1170,17 +1394,15 @@ fn handle_query<'a>(
     }
 
     // Real chunked streaming: only with a streaming executor, only outside
-    // queue mode, and only when the client opts in through X-XSQL-Stream.
+    // queue mode, only when not a bound query, and only with X-XSQL-Stream.
     let stream_header = request.header("x-xsql-stream").unwrap_or_default();
     let stream_ndjson = stream_header == "ndjson";
     let streaming_executor = config
         .streaming_executor
         .as_ref()
-        .filter(|_| !config.queue_mode)
+        .filter(|_| opts.parameters.is_none() && !config.queue_mode)
         .filter(|_| stream_ndjson || stream_header == "1" || stream_header == "true");
     if streaming_executor.is_some() && !(format == "json" || (format == "jsonl" && stream_ndjson)) {
-        // The stream is either the JSON envelope or NDJSON; any other ?format=
-        // would be silently ignored, so it is rejected before execution.
         return json_response(
             400,
             json_error(format!(
@@ -1203,8 +1425,6 @@ fn handle_query<'a>(
                 },
                 None => None,
             };
-            // Arm the /cancel snapshot at execution start (a /cancel that landed
-            // while waiting on the serialize gate must not abort this request).
             cancel_cell.store(cancel_epoch.load(Ordering::SeqCst), Ordering::SeqCst);
             if let Some(streaming_executor) = streaming_executor {
                 return QueryReply::Stream(StreamReply {
@@ -1217,21 +1437,15 @@ fn handle_query<'a>(
                     _guard: guard,
                 });
             }
-            match render_query(
+            QueryReply::Buffered(execute_buffered_query(
                 config.script_executor.as_ref(),
                 config.statement_executor.as_ref(),
                 query,
+                config.prepare_buffered_response_recovery.as_ref(),
                 &sql_text,
                 &opts,
                 &format,
-            ) {
-                Ok(body) => QueryReply::Buffered(QueryHttpResponse {
-                    status: 200,
-                    content_type: content_type_for(&format).to_string(),
-                    body,
-                }),
-                Err(err) => json_response(500, json_error(err.to_string())),
-            }
+            ))
         }
     }
 }
@@ -1251,11 +1465,7 @@ fn admit<'a>(
         .as_ref()
         .map(|max_queue| max_queue())
         .unwrap_or(config.max_queue);
-    let refusal = |status, body| QueryHttpResponse {
-        status,
-        content_type: "application/json".to_string(),
-        body,
-    };
+    let refusal = |status, body| QueryHttpResponse::plain(status, "application/json", body);
     gate.acquire(timeout, max_queue)
         .map_err(|admit| match admit {
             Admit::QueueFull => refusal(
@@ -1272,11 +1482,13 @@ fn admit<'a>(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_queued_command(
     queue: &CommandQueue,
     script_executor: Option<&Arc<ScriptExecutorFn>>,
     statement_executor: Option<&Arc<StatementExecutorFn>>,
     query: &Arc<QueryFn>,
+    recovery_factory: Option<&Arc<BufferedResponseRecoveryFactoryFn>>,
     timeout: Duration,
     shutdown: &AtomicBool,
     cancel_epoch: &Arc<AtomicU64>,
@@ -1309,25 +1521,15 @@ fn process_queued_command(
     let Some(command) = command else {
         return false;
     };
-    let response = match render_query(
+    let response = execute_buffered_query(
         script_executor,
         statement_executor,
         query,
+        recovery_factory,
         &command.sql,
         &command.opts,
         &command.format,
-    ) {
-        Ok(body) => QueryHttpResponse {
-            status: 200,
-            content_type: content_type_for(&command.format).to_string(),
-            body,
-        },
-        Err(error) => QueryHttpResponse {
-            status: 500,
-            content_type: "application/json".to_string(),
-            body: json_error(error.to_string()),
-        },
-    };
+    );
     queue.finish(&command, response);
     true
 }
@@ -1424,6 +1626,13 @@ fn status_json(config: &HttpQueryServerConfig) -> Result<String> {
     let mut status = Value::Object(fields);
     if let Some(status_fn) = &config.status_fn {
         merge_patch(&mut status, status_fn()?);
+    }
+    if let Value::Object(map) = &mut status {
+        let mut protocols = Vec::new();
+        if config.bound_parameters && config.script_executor.is_some() {
+            protocols.push(Value::String(BOUND_QUERY_PROTOCOL.to_string()));
+        }
+        map.insert("query_protocols".to_string(), Value::Array(protocols));
     }
     Ok(status.to_string())
 }

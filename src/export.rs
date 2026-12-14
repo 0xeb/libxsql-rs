@@ -17,7 +17,7 @@ struct ColumnInfo {
     column_type: String,
     not_null: bool,
     default_value: Option<String>,
-    primary_key: bool,
+    primary_key: i32,
 }
 
 /// SQLite's planner text when every plan a virtual table offered was refused
@@ -248,6 +248,12 @@ fn export_one_table(db: &mut Database, out: &mut impl Write, table: &str) -> Res
         }
     }
 
+    let mut pk_cols: Vec<&ColumnInfo> = columns.iter().filter(|col| col.primary_key > 0).collect();
+    let composite_pk = pk_cols.len() > 1;
+    if composite_pk {
+        pk_cols.sort_by_key(|col| col.primary_key);
+    }
+
     writeln!(out, "-- Table: {table}").map_err(io_error)?;
     writeln!(out, "DROP TABLE IF EXISTS {quoted_table};").map_err(io_error)?;
     writeln!(out, "CREATE TABLE {quoted_table} (").map_err(io_error)?;
@@ -256,7 +262,7 @@ fn export_one_table(db: &mut Database, out: &mut impl Write, table: &str) -> Res
         if !column.column_type.is_empty() {
             write!(out, " {}", column.column_type).map_err(io_error)?;
         }
-        if column.primary_key {
+        if column.primary_key > 0 && !composite_pk {
             write!(out, " PRIMARY KEY").map_err(io_error)?;
         }
         if column.not_null {
@@ -265,10 +271,18 @@ fn export_one_table(db: &mut Database, out: &mut impl Write, table: &str) -> Res
         if let Some(default_value) = &column.default_value {
             write!(out, " DEFAULT {default_value}").map_err(io_error)?;
         }
-        if index + 1 < columns.len() {
+        if index + 1 < columns.len() || composite_pk {
             write!(out, ",").map_err(io_error)?;
         }
         writeln!(out).map_err(io_error)?;
+    }
+    if composite_pk {
+        let pk_list = pk_cols
+            .iter()
+            .map(|col| quote_identifier(&col.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(out, "    PRIMARY KEY ({pk_list})").map_err(io_error)?;
     }
     writeln!(out, ");").map_err(io_error)?;
     writeln!(out).map_err(io_error)?;
@@ -307,7 +321,7 @@ fn load_columns(db: &mut Database, quoted_table: &str) -> Result<Vec<ColumnInfo>
                 } else {
                     Some(statement.text(4))
                 },
-                primary_key: statement.int_value(5) != 0,
+                primary_key: statement.int_value(5),
             }),
             StepResult::Done => break,
             StepResult::Busy | StepResult::Error => {

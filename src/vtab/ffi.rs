@@ -50,7 +50,15 @@ pub(crate) unsafe fn like_constraint_has_usable_prefix(
             return false;
         }
         let c0 = *text;
-        c0 != 0 && c0 != b'%' && c0 != b'_' && c0 != b'\\'
+        if c0 == 0 {
+            return false;
+        }
+        let op = (*(*info).aConstraint.add(constraint as usize)).op as c_int;
+        if op == ffi::SQLITE_INDEX_CONSTRAINT_GLOB {
+            c0 != b'*' && c0 != b'?' && c0 != b'['
+        } else {
+            c0 != b'%' && c0 != b'_' && c0 != b'\\'
+        }
     }
 }
 

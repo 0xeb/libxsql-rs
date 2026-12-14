@@ -45,6 +45,7 @@ impl ConnectionInner {
 impl Drop for ConnectionInner {
     fn drop(&mut self) {
         if !self.db.is_null() {
+            crate::vtab::unregister_connection_registry(self.db);
             unsafe {
                 ffi::sqlite3_close(self.db);
             }

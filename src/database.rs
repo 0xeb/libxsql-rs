@@ -9,6 +9,11 @@ use crate::error::{Error, Result, sqlite_ok};
 use crate::function::{FunctionArg, FunctionContext, build_args, sqlite_error};
 use crate::script::{ScriptResult, StatementResult};
 use crate::statement::{ConnectionInner, Statement, StepResult, open_connection};
+use crate::statement_inspection::{
+    InspectionFailure, StatementAccessKind, StatementInspection, StatementInspectionCapture,
+    StatementInspectionOptions,
+};
+use crate::statement_sql::{collect_safe_prepared_statement, skip_prepared_sql_trivia};
 use crate::value::{OwnedValue, ValueType};
 use crate::vtab::{CachedTableDef, GeneratorTableDef, TableDef};
 use libsqlite3_sys as ffi;
@@ -322,6 +327,302 @@ impl Database {
         self.prepare(sql)
             .map(|stmt| stmt.is_readonly())
             .unwrap_or(false)
+    }
+
+    /// Prepare and finalize one SQL statement without stepping it, returning a
+    /// bounded authorizer trace of resolved table reads/writes, functions, and
+    /// schema/control actions.
+    ///
+    /// Keeps the installed write-surface authorizer and preserves
+    /// [`Database::last_error`]. Rejects NUL bytes, PRAGMAs (including
+    /// `EXPLAIN` wrappers), and multi-statement SQL before preparation. Only
+    /// `complete == true` is a proof; partial traces on denial, error,
+    /// exhaustion, or cancellation must never authorize execution.
+    pub fn inspect_statement(
+        &mut self,
+        sql: &str,
+        options: StatementInspectionOptions,
+    ) -> StatementInspection {
+        let mut result = StatementInspection::default();
+        let connection = match self.connection() {
+            Ok(conn) => conn,
+            Err(_) => {
+                result.error = "Database not open".to_string();
+                return result;
+            }
+        };
+        if sql.len() > options.max_sql_bytes || sql.len() > i32::MAX as usize {
+            result.error = "Statement inspection SQL byte limit exceeded".to_string();
+            return result;
+        }
+        if options.timeout_ms < 0 {
+            result.error = "Invalid inspection timeout".to_string();
+            return result;
+        }
+
+        let started = Instant::now();
+        let timeout_enabled = options.timeout_ms > 0;
+        let timeout = Duration::from_millis(options.timeout_ms as u64);
+        let cancellation = options
+            .should_cancel
+            .clone()
+            .map(CancellationState::new)
+            .map(Arc::new);
+        let mut timeout_state = Box::new(TimeoutState {
+            started,
+            timeout,
+            timeout_enabled,
+            timed_out: false,
+            cancellation: cancellation.clone(),
+        });
+
+        let poll_interrupted = |state: &mut TimeoutState| -> bool { poll_timeout_state(state) };
+        let interrupt_error = |state: &TimeoutState| -> String {
+            if state.cancellation.as_ref().is_some_and(|c| c.panicked()) {
+                return "cancellation predicate panicked".to_string();
+            }
+            if state.timed_out {
+                "Statement inspection timed out".to_string()
+            } else {
+                "Statement inspection cancelled".to_string()
+            }
+        };
+
+        if poll_interrupted(&mut timeout_state) {
+            result.error = interrupt_error(&timeout_state);
+            return result;
+        }
+
+        let deadline = started + timeout;
+        let cancel_for_preflight = cancellation.clone();
+        let preflight_check = || -> bool {
+            (timeout_enabled && Instant::now() >= deadline)
+                || cancel_for_preflight.as_ref().is_some_and(|c| c.poll())
+        };
+        let statement_sql = match collect_safe_prepared_statement(sql, Some(&preflight_check)) {
+            Ok(stmt_sql) => stmt_sql,
+            Err(err) => {
+                if poll_interrupted(&mut timeout_state) {
+                    result.error = interrupt_error(&timeout_state);
+                } else {
+                    result.error = err;
+                }
+                return result;
+            }
+        };
+        if poll_interrupted(&mut timeout_state) {
+            result.error = interrupt_error(&timeout_state);
+            return result;
+        }
+
+        let registry_ptr = connection.write_surface_registry();
+        let previous_denial = crate::vtab::peek_authorizer_denial();
+        let mut capture = StatementInspectionCapture::new(&options, &mut result);
+        let capture_ptr: *mut StatementInspectionCapture<'static> =
+            (&mut capture as *mut StatementInspectionCapture<'_>).cast();
+        let previous_drop = {
+            let mut reg = unsafe { &*registry_ptr }.borrow_mut();
+            match reg.begin_inspection(capture_ptr) {
+                Some(prev) => {
+                    crate::vtab::clear_authorizer_denial();
+                    prev
+                }
+                None => {
+                    drop(reg);
+                    result.error = "Nested statement inspection is not supported".to_string();
+                    return result;
+                }
+            }
+        };
+
+        struct InspectionGuard {
+            registry_ptr: *const RefCell<crate::vtab::WriteSurfaceRegistry>,
+            previous_drop: Option<String>,
+            previous_denial: Option<String>,
+        }
+        impl Drop for InspectionGuard {
+            fn drop(&mut self) {
+                unsafe { &*self.registry_ptr }
+                    .borrow_mut()
+                    .end_inspection(self.previous_drop.take());
+                if let Some(denial) = self.previous_denial.take() {
+                    crate::vtab::set_authorizer_denial(denial);
+                } else {
+                    crate::vtab::clear_authorizer_denial();
+                }
+            }
+        }
+        let _inspection_guard = InspectionGuard {
+            registry_ptr,
+            previous_drop,
+            previous_denial,
+        };
+
+        let db = connection.raw();
+        let checker_cancel = cancellation.clone();
+        let _interrupt_guard = QueryInterruptGuard::install(
+            db,
+            true,
+            1000,
+            (&mut *timeout_state as *mut TimeoutState).cast(),
+            Box::new(move || {
+                (timeout_enabled && Instant::now() >= deadline)
+                    || checker_cancel.as_ref().is_some_and(|c| c.poll())
+            }),
+        );
+
+        let Ok(c_sql) = CString::new(statement_sql.as_str()) else {
+            drop(_interrupt_guard);
+            drop(_inspection_guard);
+            result.error = "Prepared SQL cannot contain NUL bytes".to_string();
+            return result;
+        };
+        let mut raw_stmt: *mut ffi::sqlite3_stmt = std::ptr::null_mut();
+        let mut tail_ptr: *const c_char = std::ptr::null();
+        let rc = unsafe {
+            ffi::sqlite3_prepare_v2(db, c_sql.as_ptr(), -1, &mut raw_stmt, &mut tail_ptr)
+        };
+        let readonly = if rc == ffi::SQLITE_OK && !raw_stmt.is_null() {
+            unsafe { ffi::sqlite3_stmt_readonly(raw_stmt) != 0 }
+        } else {
+            false
+        };
+        let prepare_error = if rc == ffi::SQLITE_OK {
+            String::new()
+        } else {
+            crate::vtab::peek_authorizer_denial().unwrap_or_else(|| sqlite_error(db))
+        };
+        let whole_statement = !tail_ptr.is_null() && {
+            let offset = unsafe { tail_ptr.offset_from(c_sql.as_ptr()) };
+            offset >= 0
+                && (offset as usize) <= statement_sql.len()
+                && skip_prepared_sql_trivia(&statement_sql, offset as usize) == statement_sql.len()
+        };
+        let final_rc = if !raw_stmt.is_null() {
+            unsafe { ffi::sqlite3_finalize(raw_stmt) }
+        } else {
+            ffi::SQLITE_OK
+        };
+
+        let failure = capture.failure;
+        drop(_interrupt_guard);
+        drop(_inspection_guard);
+
+        result.readonly = readonly;
+        let classified_write = result.accesses.iter().any(|access| {
+            matches!(
+                access.kind,
+                StatementAccessKind::Insert
+                    | StatementAccessKind::Update
+                    | StatementAccessKind::Delete
+                    | StatementAccessKind::Schema
+                    | StatementAccessKind::Control
+            )
+        });
+
+        if poll_interrupted(&mut timeout_state) {
+            result.error = interrupt_error(&timeout_state);
+        } else if failure == InspectionFailure::Limit {
+            result.error = "Statement inspection event/text limit exceeded".to_string();
+        } else if failure == InspectionFailure::Denied {
+            result.error = "Statement inspection access denied".to_string();
+        } else if failure == InspectionFailure::Unknown {
+            result.error = "Unknown statement inspection action".to_string();
+        } else if failure == InspectionFailure::Exception {
+            result.error = "Statement inspection callback failed".to_string();
+        } else if rc != ffi::SQLITE_OK {
+            result.error = prepare_error;
+        } else if raw_stmt.is_null() || !whole_statement || final_rc != ffi::SQLITE_OK {
+            result.error =
+                "Statement inspection did not prepare one complete statement".to_string();
+        } else if !result.readonly && !classified_write {
+            result.error = "Unclassified non-readonly statement".to_string();
+        } else {
+            result.complete = true;
+        }
+        result
+    }
+
+    /// Register an application-owned SQLite virtual-table module without
+    /// exposing the raw `sqlite3*` handle.
+    ///
+    /// Ownership of `context` transfers on every call, including failure:
+    /// `destroy_context` runs immediately on pre-registration failure and via
+    /// SQLite after all tables using the module disconnect.
+    ///
+    /// # Safety
+    /// `module` must remain valid for SQLite's lifetime and all callbacks must
+    /// satisfy SQLite's C ABI and never unwind across FFI. Successful
+    /// `xCreate`/`xConnect` callbacks should call
+    /// [`crate::vtab::write_surface_connected`], `xDestroy` should call
+    /// [`crate::vtab::write_surface_destroyed`], and mutating `xUpdate` should
+    /// call [`crate::vtab::note_vtab_write`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn register_sqlite_module(
+        &mut self,
+        name: &str,
+        module: *const ffi::sqlite3_module,
+        context: *mut c_void,
+        destroy_context: Option<unsafe extern "C" fn(*mut c_void)>,
+        insertable: bool,
+        deletable: bool,
+        writable_columns: Vec<String>,
+    ) -> Result<()> {
+        let destroy = || {
+            if let Some(dtor) = destroy_context {
+                unsafe { dtor(context) };
+            }
+        };
+        let connection = match self.connection() {
+            Ok(conn) => conn,
+            Err(err) => {
+                destroy();
+                self.last_error = "Database not open".to_string();
+                return Err(err);
+            }
+        };
+        if name.is_empty() {
+            destroy();
+            self.last_error = "SQLite module name must not be empty".to_string();
+            return Err(Error::Message(self.last_error.clone()));
+        }
+        let Ok(c_name) = CString::new(name) else {
+            destroy();
+            self.last_error = "SQLite module name must not contain NUL".to_string();
+            return Err(Error::Message(self.last_error.clone()));
+        };
+        if module.is_null() {
+            destroy();
+            self.last_error = "SQLite module must not be null".to_string();
+            return Err(Error::Message(self.last_error.clone()));
+        }
+        if unsafe { (*module).xConnect.is_none() } {
+            destroy();
+            self.last_error = "SQLite module requires xConnect".to_string();
+            return Err(Error::Message(self.last_error.clone()));
+        }
+        let db = connection.raw();
+        let rc = unsafe {
+            ffi::sqlite3_create_module_v2(db, c_name.as_ptr(), module, context, destroy_context)
+        };
+        if !sqlite_ok(rc) {
+            let message = sqlite_error(db);
+            self.last_error = message.clone();
+            return Err(Error::sqlite(rc, message));
+        }
+        let caps = crate::vtab::WriteCaps {
+            insertable,
+            deletable,
+            writable_columns: writable_columns
+                .into_iter()
+                .map(|c| c.to_ascii_lowercase())
+                .collect(),
+        };
+        unsafe { &*connection.write_surface_registry() }
+            .borrow_mut()
+            .record_module(name, caps);
+        self.last_error.clear();
+        Ok(())
     }
 
     /// Registers `def` as a virtual-table module named after the table.
