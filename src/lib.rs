@@ -106,7 +106,7 @@ pub mod runtime_settings;
 pub mod script;
 /// Blocking HTTP query server and client (the `thinclient` feature): query
 /// endpoint, status/cancel/shutdown routes, auth, queue mode, CLI parsing, and
-/// clipboard helpers.
+/// URL-host rendering, banners, and a clipboard copy.
 #[cfg(feature = "thinclient")]
 pub mod thinclient;
 /// Virtual-table builders and the SQLite module machinery for the `table`,

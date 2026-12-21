@@ -23,10 +23,10 @@ use tiny_http::{
     Header as TinyHeader, Request as TinyRequest, Response as TinyResponse, Server as TinyServer,
 };
 
-use super::clipboard::format_url_host;
 use super::compress;
 use super::json::{json_error, json_error_with_hint};
 use super::streaming::{StreamJob, respond_streaming};
+use super::url_host::format_url_host;
 use super::{
     BufferedHttpResponse, BufferedResponseRecoveryFactoryFn, CancelFn, DurationFn, HttpRequest,
     InterruptFn, QueryFn, RouteFn, ScriptExecutorFn, SizeFn, StatementExecutorFn, StatusFn,

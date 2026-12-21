@@ -20,7 +20,7 @@ The public crate is `libxsql`.
 
 ```toml
 [dependencies]
-libxsql = "0.0.5"
+libxsql = "0.0.6"
 ```
 
 Development alternatives — track the git repository or a local checkout:
@@ -116,8 +116,8 @@ libxsql = { path = "." }
   `counts_as_write(false)`, as `runtime_settings` does.
 - A blocking thinclient module with an HTTP query server, lower-level custom
   route server, client, queue mode, JSON status/error helpers, shutdown/status
-  and cancellation routes, auth token handling, extra routes, clipboard payload
-  helpers, and CLI argument parsing. In-flight `/cancel` is advertised only for
+  and cancellation routes, auth token handling, extra routes, URL-host
+  rendering, startup banners, a clipboard copy, and CLI argument parsing. In-flight `/cancel` is advertised only for
   a `script_executor`, the executor shape that receives a cancellation
   predicate, and `cancel_fn` forwards a `/cancel` downstream (a failure is a
   502). When a token is configured, `/status` requires it by default;

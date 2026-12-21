@@ -7,7 +7,7 @@
 use crate::{Error, Result};
 use std::time::Duration;
 
-use super::clipboard::format_url_host;
+use super::url_host::format_url_host;
 
 /// HTTP client connection settings.
 #[derive(Clone, Debug)]

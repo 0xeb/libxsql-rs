@@ -258,6 +258,13 @@ struct CachedInner<Row> {
     row_lookup: Option<Box<CachedLookup<Row>>>,
     row_populator: Option<Box<CachedPopulator<Row>>>,
     update_from_column_values: bool,
+    /// Shared cache: lazily built on first query and shared across all
+    /// cursors for the engine's lifetime. Opt-out model: the default is
+    /// `true`, so a table caches across queries unless it calls
+    /// [`CachedTableBuilder::no_shared_cache`]. Correct only over IMMUTABLE
+    /// data or static rows; a table over MUTABLE engine state must opt out or
+    /// it serves stale rows after out-of-band edits. Mirrors the C++
+    /// `CachedTableDef::use_shared_cache`.
     use_shared_cache: bool,
     shared_cache: RefCell<SharedCache<Row>>,
     /// Monotonic count of writes through this table (INSERT/UPDATE/DELETE). A
@@ -611,7 +618,13 @@ impl<Row: 'static> CachedTableBuilder<Row> {
     }
 
     /// Disable the process-wide shared cache; each cursor builds its own local
-    /// cache instead.
+    /// cache instead, rebuilt per statement.
+    ///
+    /// Without this call a table keeps its rows across queries for the
+    /// engine's lifetime, which is correct only over IMMUTABLE data. Any table
+    /// over MUTABLE engine state (names, comments, types, anything another
+    /// process or an out-of-band edit can change) must call this, or it
+    /// serves stale rows.
     pub fn no_shared_cache(mut self) -> Self {
         self.use_shared_cache = false;
         self

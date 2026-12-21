@@ -76,6 +76,7 @@ pub type BufferedResponseRecoveryFactoryFn = dyn Fn(
 /// [`crate::stream_database_script_ndjson`] take a sink of exactly this shape.
 pub type StreamSink<'a> = dyn FnMut(&str) -> bool + 'a;
 
+mod banner;
 mod cli;
 mod client;
 mod clipboard;
@@ -84,15 +85,15 @@ mod custom_server;
 mod http_query_server;
 mod json;
 mod streaming;
+mod url_host;
 
+pub use banner::{
+    format_http_info, format_http_info_default, format_http_status, format_http_status_default,
+};
 pub use cli::{CliArgs, CliMode, parse_cli_args};
 pub use client::{ClientConfig, ThinClient};
 pub use clipboard::{
-    build_http_clipboard_payload, build_mcp_clipboard_payload, clear_clipboard_copy_override,
-    extract_http_start_endpoint, extract_mcp_start_endpoint, extract_url_host_from_output_line,
-    format_connect_url_host, format_http_info, format_http_info_default, format_http_status,
-    format_http_status_default, format_url_host, normalize_clipboard_host, parse_started_port,
-    set_clipboard_copy_override, try_copy_text_to_clipboard_windows,
+    clear_clipboard_copy_override, set_clipboard_copy_override, try_copy_text_to_clipboard_windows,
 };
 pub use custom_server::{Server, ServerConfig};
 pub use http_query_server::{
@@ -103,6 +104,7 @@ pub use json::{
     make_success_json, result_to_json,
 };
 pub use streaming::StreamWriteCoalescer;
+pub use url_host::{format_connect_url_host, format_url_host, normalize_url_host};
 
 #[derive(Debug)]
 pub(crate) struct HttpRequest {
