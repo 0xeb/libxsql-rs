@@ -20,7 +20,7 @@ The public crate is `libxsql`.
 
 ```toml
 [dependencies]
-libxsql = "0.0.6"
+libxsql = "0.0.7"
 ```
 
 Development alternatives — track the git repository or a local checkout:

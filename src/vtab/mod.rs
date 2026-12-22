@@ -27,11 +27,13 @@ pub(crate) fn replace_vtab_interrupt_checker(
     VTAB_INTERRUPT_CHECKER.with(|slot| slot.replace(checker))
 }
 
-/// Set a detailed error for the current virtual-table mutation callback.
+/// Set a detailed error for the current virtual-table callback.
 ///
 /// A writable column setter, insert, or delete callback still returns `bool`;
 /// returning `false` after calling this function makes SQLite surface this
-/// message instead of the generic failure diagnostic.
+/// message instead of the generic failure diagnostic. A read callback (a cache
+/// builder, a generator or filter factory, an iterator's `next`) that calls it
+/// fails the statement with this message, as in the C++ core.
 pub fn set_vtab_error(message: impl Into<String>) {
     VTAB_CALLBACK_ERROR.with(|slot| {
         *slot.borrow_mut() = Some(message.into());
@@ -46,6 +48,25 @@ fn take_vtab_callback_error() -> Option<String> {
 /// delete callback.
 pub(crate) fn begin_vtab_callback() {
     let _ = take_vtab_callback_error();
+}
+
+/// Whether a callback left a reason with [`set_vtab_error`] that nobody took.
+pub(crate) fn vtab_callback_error_pending() -> bool {
+    VTAB_CALLBACK_ERROR.with(|slot| slot.borrow().is_some())
+}
+
+/// End a read callback unit (xFilter / xNext), which began with
+/// [`begin_vtab_callback`]: a reason a builder, factory or iterator left with
+/// [`set_vtab_error`] fails the statement even though the callback returned
+/// normally. An error the unit already returned wins.
+pub(crate) fn finish_read_unit(
+    result: std::thread::Result<Result<()>>,
+) -> std::thread::Result<Result<()>> {
+    let pending = take_vtab_callback_error();
+    match (result, pending) {
+        (Ok(Ok(())), Some(message)) => Ok(Err(Error::Message(message))),
+        (result, _) => result,
+    }
 }
 
 /// The error for an insert or delete callback that returned `false`: the reason

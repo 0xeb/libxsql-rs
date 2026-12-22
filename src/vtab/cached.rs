@@ -30,7 +30,8 @@ use super::{
     ColumnType, ConstraintOp, ConstraintRequest, FILTER_NONE, GeneratorConstraintArg, ModifyHook,
     RowIterator, TransactionHooks, TransactionLifecycle, TransactionState, WriteCaps,
     WriteSurfaceRegistry, apply_update_columns, begin_vtab_callback, connect_write_surface,
-    destroy_write_surface, table_write_counter, vtab_callback_failure,
+    destroy_write_surface, finish_read_unit, table_write_counter, vtab_callback_error_pending,
+    vtab_callback_failure,
 };
 
 const CACHED_ROWID_SCAN: c_int = -3;
@@ -354,6 +355,12 @@ impl<Row> CachedInner<Row> {
         cache.sorted_indexes.clear();
         if let Some(cache_builder) = self.cache_builder.as_ref() {
             cache_builder(&mut cache.data);
+        }
+        // A failed build is not kept: its error fails this statement and the
+        // next query builds again, as in the C++ core.
+        if vtab_callback_error_pending() {
+            cache.data.clear();
+            return;
         }
         let mut indexes = Vec::with_capacity(self.indexes.len());
         for index in &self.indexes {
@@ -1699,6 +1706,7 @@ unsafe extern "C" fn cached_vtab_filter<Row: 'static>(
     argc: c_int,
     argv: *mut *mut ffi::sqlite3_value,
 ) -> c_int {
+    begin_vtab_callback();
     unsafe {
         let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
             let cursor = cursor
@@ -2038,11 +2046,12 @@ unsafe extern "C" fn cached_vtab_filter<Row: 'static>(
             }
             Ok(())
         }));
-        finish_cursor_unit(cursor, result)
+        finish_cursor_unit(cursor, finish_read_unit(result))
     }
 }
 
 unsafe extern "C" fn cached_vtab_next<Row>(cursor: *mut ffi::sqlite3_vtab_cursor) -> c_int {
+    begin_vtab_callback();
     unsafe {
         let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
             let cursor = cursor
@@ -2056,7 +2065,7 @@ unsafe extern "C" fn cached_vtab_next<Row>(cursor: *mut ffi::sqlite3_vtab_cursor
             }
             Ok(())
         }));
-        finish_cursor_unit(cursor, result)
+        finish_cursor_unit(cursor, finish_read_unit(result))
     }
 }
 

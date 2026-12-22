@@ -27,7 +27,8 @@ use super::{
     ColumnType, ConstraintOp, ConstraintRequest, FILTER_NONE, Generator, GeneratorConstraintArg,
     ModifyHook, RowIterator, TransactionHooks, TransactionLifecycle, WriteCaps,
     WriteSurfaceRegistry, apply_update_columns, begin_vtab_callback, connect_write_surface,
-    destroy_write_surface, table_write_counter, vtab_callback_failure,
+    destroy_write_surface, finish_read_unit, table_write_counter, take_vtab_callback_error,
+    vtab_callback_failure,
 };
 
 const MISSING_REQUIRED_CONSTRAINT: c_int = -2;
@@ -53,6 +54,16 @@ impl From<Error> for CursorFailure {
 }
 
 type CursorResult = std::result::Result<(), CursorFailure>;
+
+/// [`finish_read_unit`] for xFilter, whose result may also be a refusal.
+fn finish_refusable_read_unit(
+    result: std::thread::Result<CursorResult>,
+) -> std::thread::Result<CursorResult> {
+    match (result, take_vtab_callback_error()) {
+        (Ok(Ok(())), Some(message)) => Ok(Err(CursorFailure::Failed(Error::Message(message)))),
+        (result, _) => result,
+    }
+}
 
 /// [`finish_cursor_unit`] for a callback that may refuse the scan.
 unsafe fn finish_refusable_cursor_unit(
@@ -1238,6 +1249,7 @@ unsafe extern "C" fn generator_vtab_filter<Row>(
     argc: c_int,
     argv: *mut *mut ffi::sqlite3_value,
 ) -> c_int {
+    begin_vtab_callback();
     unsafe {
         let result = catch_unwind(AssertUnwindSafe(|| -> CursorResult {
             let cursor = cursor
@@ -1364,11 +1376,12 @@ unsafe extern "C" fn generator_vtab_filter<Row>(
             cursor.generator = Some(generator);
             Ok(())
         }));
-        finish_refusable_cursor_unit(cursor, result)
+        finish_refusable_cursor_unit(cursor, finish_refusable_read_unit(result))
     }
 }
 
 unsafe extern "C" fn generator_vtab_next<Row>(cursor: *mut ffi::sqlite3_vtab_cursor) -> c_int {
+    begin_vtab_callback();
     unsafe {
         let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
             let cursor = cursor
@@ -1386,7 +1399,7 @@ unsafe extern "C" fn generator_vtab_next<Row>(cursor: *mut ffi::sqlite3_vtab_cur
             }
             Ok(())
         }));
-        finish_cursor_unit(cursor, result)
+        finish_cursor_unit(cursor, finish_read_unit(result))
     }
 }
 

@@ -22,7 +22,8 @@ use super::index_key;
 use super::{
     ColumnType, FILTER_NONE, ModifyHook, RowIterator, TransactionHooks, TransactionLifecycle,
     WriteCaps, WriteSurfaceRegistry, apply_update_columns, begin_vtab_callback,
-    connect_write_surface, destroy_write_surface, table_write_counter, vtab_callback_failure,
+    connect_write_surface, destroy_write_surface, finish_read_unit, table_write_counter,
+    vtab_callback_failure,
 };
 
 type Getter = dyn for<'a> Fn(&mut FunctionContext<'a>, usize) + 'static;
@@ -845,6 +846,7 @@ unsafe extern "C" fn vtab_filter(
     argc: c_int,
     argv: *mut *mut ffi::sqlite3_value,
 ) -> c_int {
+    begin_vtab_callback();
     unsafe {
         let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
             let cursor = cursor
@@ -885,11 +887,12 @@ unsafe extern "C" fn vtab_filter(
             cursor.total = (cursor.def.row_count)();
             Ok(())
         }));
-        finish_cursor_unit(cursor, result)
+        finish_cursor_unit(cursor, finish_read_unit(result))
     }
 }
 
 unsafe extern "C" fn vtab_next(cursor: *mut ffi::sqlite3_vtab_cursor) -> c_int {
+    begin_vtab_callback();
     unsafe {
         let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
             let cursor = cursor
@@ -905,7 +908,7 @@ unsafe extern "C" fn vtab_next(cursor: *mut ffi::sqlite3_vtab_cursor) -> c_int {
             }
             Ok(())
         }));
-        finish_cursor_unit(cursor, result)
+        finish_cursor_unit(cursor, finish_read_unit(result))
     }
 }
 
