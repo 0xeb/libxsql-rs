@@ -1958,8 +1958,18 @@ unsafe extern "C" fn generator_vtab_best_index<Row>(
                 .map(|estimate| estimate())
                 .unwrap_or(1_000);
             info.idxNum = FILTER_NONE;
-            info.estimatedCost = estimated_rows as f64;
-            info.estimatedRows = estimated_rows as i64;
+            if vtab.def.full_scan_error.is_some() {
+                // The table refuses a full scan, so this plan can only fail:
+                // priced like a missing required constraint, SQLite picks it last
+                // and a join feeds the table its constraint from another table.
+                // Alone in a query it is still the only plan and the refusal
+                // stands. (Same pricing as the C++ core, libxsql-c and libxsql-py.)
+                info.estimatedCost = 1e9;
+                info.estimatedRows = 1;
+            } else {
+                info.estimatedCost = estimated_rows as f64;
+                info.estimatedRows = estimated_rows as i64;
+            }
             // Carry colUsed to xFilter via idxStr (like the cached table) so a
             // projection-aware generator can skip expensive unused columns. Only the
             // FILTER_NONE plan uses idxStr here (filter plans returned above).
